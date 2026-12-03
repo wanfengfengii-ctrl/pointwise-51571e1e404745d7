@@ -9,6 +9,7 @@ from urllib.parse import parse_qs, urlsplit
 from intake.backing import prepare_backing_submissions
 from intake.capture import capture_sample
 from intake.source_ledger import init_samples
+from monitor.audition import accept_audition_packet, init_audition_delivery
 from monitor.inbox import accept_frame, init_inbox
 from monitor.playback import play
 from monitor.receipts import init_receipts, lookup_receipt
@@ -20,6 +21,9 @@ from program.frame_store import init_frames
 from program.issue import issue_frame
 from review.archive import init_review_archive, read_review
 from review.seal import create_review
+from session.audition import (
+    init_audition_conventions, read_audition_convention, read_audition_delivery,
+)
 from session.catalog import RehearsalError, init_lessons, require_id, require_lesson, require_seat
 from session.opening import open_lesson
 from session.script import seed_scripts
@@ -42,6 +46,7 @@ def init_rehearsal(source_db: str | Path, monitor_db: str | Path) -> None:
         init_lessons(db)
         init_samples(db)
         init_frames(db)
+        init_audition_conventions(db)
     with closing(sqlite3.connect(monitor, timeout=10)) as db, db:
         db.execute('BEGIN IMMEDIATE')
         init_lessons(db)
@@ -50,6 +55,8 @@ def init_rehearsal(source_db: str | Path, monitor_db: str | Path) -> None:
         init_seat_state(db)
         init_receipts(db)
         init_review_archive(db)
+        init_audition_conventions(db)
+        init_audition_delivery(db)
 
 
 def _required(args: dict, *fields: str) -> tuple:
@@ -68,12 +75,34 @@ def _query_object(query: str) -> dict:
     return {name: values[0] for name, values in args.items()}
 
 
+def _lesson_arguments(args: dict) -> tuple[str, str, list, list, object]:
+    required = {'lesson_id', 'script_id', 'microphones', 'seats'}
+    keys = set(args)
+    if not keys <= required | {'audition'} or not required <= keys:
+        raise RehearsalError('invalid_parameters')
+    return (
+        args['lesson_id'], args['script_id'], args['microphones'], args['seats'],
+        args.get('audition'),
+    )
+
+
 def _source_request(db: sqlite3.Connection, desk: Path, method: str, path: str, args: dict) -> dict:
     match method, path:
         case 'POST', '/lessons':
-            parameters = _required(args, 'lesson_id', 'script_id', 'microphones', 'seats')
+            lesson_id, script_id, microphones, seats, audition_spec = _lesson_arguments(args)
             db.execute('ATTACH DATABASE ? AS desk', (desk.as_uri() + '?mode=rw',))
-            return open_lesson(db, *parameters, publish_to_desk=True).to_dict()
+            lesson = open_lesson(
+                db, lesson_id, script_id, microphones, seats,
+                audition_spec=audition_spec, publish_to_desk=True,
+            )
+            result = lesson.to_dict()
+            convention = read_audition_convention(db, lesson.lesson_id)
+            if convention is not None:
+                result['audition'] = convention.opening_view()
+            return result
+        case 'GET', '/auditions':
+            lesson_id, = _required(args, 'lesson_id')
+            return read_audition_delivery(db, lesson_id)
         case 'GET', '/backing':
             lesson_id, = _required(args, 'lesson_id')
             return {'samples': [row.to_dict() for row in prepare_backing_submissions(db, lesson_id)]}
@@ -94,8 +123,23 @@ def _source_request(db: sqlite3.Connection, desk: Path, method: str, path: str, 
             raise RehearsalError('unknown_route', 404)
 
 
+def _play_arguments(args: dict) -> tuple[str, str, int, str, str | None]:
+    required = {'lesson_id', 'seat_id', 'beat', 'request_id'}
+    keys = set(args)
+    if not keys <= required | {'version_id'} or not required <= keys:
+        raise RehearsalError('invalid_parameters')
+    return (
+        args['lesson_id'], args['seat_id'], args['beat'], args['request_id'],
+        args.get('version_id'),
+    )
+
+
 def _monitor_request(db: sqlite3.Connection, method: str, path: str, args: dict) -> dict:
     match method, path:
+        case 'POST', '/monitor/auditions':
+            lesson_id, seat_id, packet = _required(args, 'lesson_id', 'seat_id', 'audition')
+            stored = accept_audition_packet(db, lesson_id, seat_id, packet)
+            return {'status': 'received', 'audition': stored}
         case 'POST', '/monitor/inbox':
             lesson_id, seat_id, payload = _required(args, 'lesson_id', 'seat_id', 'frame')
             stored = accept_frame(db, lesson_id, seat_id, decode_frame(payload))
@@ -105,8 +149,8 @@ def _monitor_request(db: sqlite3.Connection, method: str, path: str, args: dict)
             ordered = set_selection(db, lesson_id, seat_id, muted)
             return {'lesson_id': lesson_id, 'seat_id': seat_id, 'muted': list(ordered)}
         case 'POST', '/monitor/play':
-            parameters = _required(args, 'lesson_id', 'seat_id', 'beat', 'request_id')
-            return play(db, *parameters)
+            lesson_id, seat_id, beat, request_id, version_id = _play_arguments(args)
+            return play(db, lesson_id, seat_id, beat, request_id, version_id)
         case 'GET', '/monitor/receipts':
             lesson_id, seat_id, request_id = _required(args, 'lesson_id', 'seat_id', 'request_id')
             require_seat(require_lesson(db, lesson_id), seat_id)
@@ -166,6 +210,9 @@ def _serve(db_path: Path, port: int, dispatch) -> ThreadingHTTPServer:
             except sqlite3.Error as exc:
                 self.log_error('database error: %s', exc)
                 status, result = 503, {'error': 'storage_unavailable'}
+            except Exception as exc:  # keep the loopback contract as JSON
+                self.log_error('request error: %r', exc)
+                status, result = 500, {'error': 'internal_error'}
             payload = json.dumps(result, ensure_ascii=True).encode('utf-8')
             self.send_response(status)
             self.send_header('Content-Type', 'application/json; charset=utf-8')

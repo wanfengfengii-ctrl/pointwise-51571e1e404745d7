@@ -13,9 +13,11 @@ class FirstPlayReceipt:
     frame_id: str
     sample: int
     provenance: tuple[tuple[str, str], ...]
+    audition_id: str | None = None
+    version_id: str | None = None
 
     def to_dict(self) -> dict:
-        return {
+        result = {
             'lesson_id': self.lesson_id,
             'seat_id': self.seat_id,
             'request_id': self.request_id,
@@ -26,6 +28,10 @@ class FirstPlayReceipt:
             'selected_sources': [source for source, _ in self.provenance],
             'provenance': [{'source': source, 'take': take} for source, take in self.provenance],
         }
+        if self.audition_id is not None:
+            result['audition_id'] = self.audition_id
+            result['version_id'] = self.version_id
+        return result
 
     @classmethod
     def from_dict(cls, payload: dict) -> 'FirstPlayReceipt':
@@ -33,6 +39,7 @@ class FirstPlayReceipt:
             payload['lesson_id'], payload['seat_id'], payload['request_id'],
             payload['beat'], payload['play_order'], payload['frame_id'], payload['sample'],
             tuple((item['source'], item['take']) for item in payload['provenance']),
+            payload.get('audition_id'), payload.get('version_id'),
         )
 
 
