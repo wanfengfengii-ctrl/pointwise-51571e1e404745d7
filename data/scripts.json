@@ -1,0 +1,6 @@
+[
+  {"script_id": "duet", "first_beat": 1, "last_beat": 2, "backing_samples": [90, 80]},
+  {"script_id": "falling", "first_beat": 1, "last_beat": 3, "backing_samples": [-120, -83, -80]},
+  {"script_id": "thresholds", "first_beat": 1, "last_beat": 8, "backing_samples": [100, -100, 101, 201, 80, 202, 203, 80]},
+  {"script_id": "pickup", "first_beat": 7, "last_beat": 8, "backing_samples": [20, 18]}
+]
